@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Hanime1 Auxiliary
 // @namespace    https://github.com/wkyuu/slumbernana-monkey
-// @version      0.1.0
+// @version      0.2.3
 // @description  Hanime1 一键下载与清单批量下载辅助
 // @author       wkyuu
 // @match        https://hanime1.me/*
@@ -29,7 +29,10 @@
 	const DIMENSION_PATTERN = /(?:^|[^\d])(\d{3,4})\s*[x×]\s*(\d{3,4})(?:$|[^\d])/gi;
 	const K_PATTERN = /(?:^|[^\d])([248])\s*[kK]\b/g;
 	const PANEL_ID = 'hanime1-auxiliary-panel';
+	const INSTANCE_KEY = '__hanime1AuxiliaryInstance__';
 	const DOWNLOAD_STATUS_ID = 'hanime1-auxiliary-download-status';
+	const PLAYLIST_ROOT_SELECTOR = '#playlist-scroll';
+	const PLAYLIST_ITEM_SELECTOR = '.related-watch-wrap';
 	const JOB_STORAGE_PREFIX = 'hanime1-auxiliary-job:';
 	const AUTO_DOWNLOAD_PARAMETER = 'autoDownload';
 	const JOB_PARAMETER = 'hanime1AuxJob';
@@ -43,7 +46,8 @@
 		routeKey: '',
 		domObserver: null,
 		downloadPromise: null,
-		watchController: null
+		watchController: null,
+		historyMethods: null
 	};
 
 	function getApi(name) {
@@ -217,7 +221,11 @@
 	function collectWatchLinks(root) {
 		const links = [];
 		const seen = new Set();
-		collectVideoLinkElements(root).forEach(element => {
+		const playlistItems = root?.querySelectorAll?.(PLAYLIST_ITEM_SELECTOR);
+		const elements = playlistItems?.length
+			? Array.from(playlistItems).flatMap(item => collectVideoLinkElements(item))
+			: collectVideoLinkElements(root);
+		elements.forEach(element => {
 			const parsed = parseVideoUrl(getElementUrl(element));
 			if (!parsed || seen.has(parsed.id)) {
 				return;
@@ -253,6 +261,11 @@
 
 	function findPlaylistRoots() {
 		const roots = [];
+		const playlist = document.querySelector(PLAYLIST_ROOT_SELECTOR);
+		if (playlist) {
+			return collectWatchLinks(playlist).length ? [playlist] : [];
+		}
+
 		const headings = Array.from(document.querySelectorAll('h1, h2, h3, h4, h5, h6, [role="heading"]'))
 			.filter(isPlaylistHeading);
 
@@ -283,6 +296,7 @@
 		}
 
 		const fallbackSelectors = [
+			PLAYLIST_ROOT_SELECTOR,
 			'[class*="playlist"]',
 			'[class*="series"]',
 			'[class*="episode-list"]',
@@ -324,11 +338,11 @@
 
 	function getPageTitle() {
 		const preferredSelectors = [
+			'h3',
 			'[data-video-title]',
 			'.video-show-title',
 			'.video-title',
 			'[class*="video-title"]',
-			'h3',
 			'h1',
 			'h2'
 		];
@@ -417,15 +431,28 @@
 	}
 
 	function collectDownloadCandidates() {
-		const selectors = [
-			'table.download-table a[data-url], table.download-table a[download], table.download-table a[href]',
-			'a[data-url]',
-			'a.exoclick-popunder.juicyads-popunder',
-			'a[style*="background-color: crimson"]',
+		const directSelectors = [
+			'table.download-table a[data-url]',
+			'a[data-url][download]',
+			'a[data-url]'
+		];
+		const fallbackSelectors = [
+			'table.download-table a[download]',
+			'table.download-table a[href]',
 			'a[download]'
 		];
 		const elements = [];
 		const seenElements = new Set();
+		const directElements = directSelectors.flatMap(selector => Array.from(document.querySelectorAll(selector)));
+		const hasUsableDirectElement = directElements.some(element => {
+			const url = getDirectUrl(element);
+			return url && !isSiteUrl(url);
+		});
+		const selectors = hasUsableDirectElement ? directSelectors : [
+			...fallbackSelectors,
+			'a.exoclick-popunder.juicyads-popunder',
+			'a[style*="background-color: crimson"]'
+		];
 		selectors.forEach(selector => {
 			document.querySelectorAll(selector).forEach(element => {
 				if (!seenElements.has(element)) {
@@ -540,7 +567,7 @@
 				name: filename,
 				saveAs: false,
 				conflictAction: 'uniquify',
-				headers: { Referer: 'https://hanime1.me/' },
+				headers: { Referer: 'https://hanime1.me/', Origin: 'https://hanime1.me' },
 				onload: () => finish({ completed: true, fallback: false }),
 				onerror: error => {
 					console.warn('[Hanime1 Auxiliary] GM_download 失败，改用浏览器下载', error);
@@ -768,60 +795,232 @@
 		});
 	}
 
-	function installNativeDownloadInterceptor(controller) {
-		const button = document.querySelector('#video-download-btn');
-		if (!(button instanceof Element)) {
-			return;
-		}
-		const existing = button.__hanime1Auxiliary;
-		if (existing) {
-			existing.controller = controller;
-			return;
-		}
-
-		const marker = { controller };
-		button.__hanime1Auxiliary = marker;
-		button.addEventListener('click', event => {
-			if (!event.isTrusted || marker.controller.busy) {
-				return;
-			}
-			event.preventDefault();
-			event.stopImmediatePropagation();
-			void marker.controller.startSingle();
-		}, true);
-	}
-
 	function createWatchController() {
+		const FAB_SIZE = 54;
+		const EDGE_GAP = 16;
+		const DRAG_THRESHOLD = 6;
+		const POSITION_KEY = `${PANEL_ID}:position`;
 		const panel = document.createElement('div');
 		panel.id = PANEL_ID;
 		const shadow = panel.attachShadow({ mode: 'open' });
 		shadow.innerHTML = `
 			<style>
-				:host { all: initial; position: fixed; right: 16px; bottom: 16px; z-index: 2147483646; }
-				.panel { box-sizing: border-box; width: min(292px, calc(100vw - 32px)); padding: 12px;
-					border: 1px solid #d7d7d7; border-radius: 10px; background: #fff; color: #222;
-					box-shadow: 0 4px 18px #0003; font: 14px/1.5 system-ui, sans-serif; }
-				.title { display: block; margin-bottom: 8px; font-size: 14px; }
-				.actions { display: grid; gap: 8px; }
-				button { width: 100%; padding: 8px 10px; border: 0; border-radius: 6px; cursor: pointer;
-					background: #d23b3b; color: #fff; font: inherit; }
-				button.secondary { background: #303030; }
-				button:disabled { opacity: .5; cursor: wait; }
-				.status { margin-top: 9px; color: #555; font-size: 12px; overflow-wrap: anywhere; }
+				:host { position: fixed; left: 0; top: 0; width: ${FAB_SIZE}px; height: ${FAB_SIZE}px;
+					z-index: 2147483646; display: block; contain: layout style; }
+				.surface { position: relative; width: ${FAB_SIZE}px; height: ${FAB_SIZE}px;
+					color: #1f2937; font: 14px/1.5 system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+				.menu { position: absolute; z-index: 1; box-sizing: border-box; width: max-content;
+					min-width: 250px; max-width: min(330px, calc(100vw - 32px));
+					padding: 12px; border: 1px solid #e5b4be; border-radius: 14px;
+					background: rgba(255, 250, 251, .98); color: #3f2930;
+					box-shadow: 0 8px 28px rgba(111, 31, 49, .2); backdrop-filter: blur(8px);
+					transform-origin: bottom right; animation: menu-in 160ms ease-out both; }
+				.menu[data-placement="bottom-left"] { top: calc(100% + 10px); left: 0; transform-origin: top left; }
+				.menu[data-placement="bottom-right"] { top: calc(100% + 10px); right: 0; transform-origin: top right; }
+				.menu[data-placement="top-left"] { bottom: calc(100% + 10px); left: 0; transform-origin: bottom left; }
+				.menu[data-placement="top-right"] { bottom: calc(100% + 10px); right: 0; transform-origin: bottom right; }
+				.heading { display: block; margin: 0 0 10px; font-size: 14px; }
+				.action-row { display: flex; align-items: center; justify-content: space-between; gap: 14px; }
+				.action-row + .action-row { margin-top: 8px; }
+				.action-label { max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+				.actions button { display: grid; place-items: center; flex: 0 0 auto; width: 42px; height: 42px;
+					padding: 0; border: 1px solid #c77889; border-radius: 50%; cursor: pointer;
+					background: #fff; color: #a63e56; font: inherit; box-shadow: 0 3px 10px rgba(111, 31, 49, .14);
+					transition: background 160ms ease, color 160ms ease, transform 160ms ease; }
+				.actions button::before { content: attr(data-icon); font-size: 22px; line-height: 1; }
+				.actions button:hover { background: #a63e56; color: #fff; transform: translateY(-1px); }
+				.actions button:disabled { opacity: .45; cursor: wait; transform: none; }
+				.status { max-width: 290px; margin-top: 10px; color: #795b64; font-size: 12px; overflow-wrap: anywhere; }
+				.fab-toggle { position: absolute; inset: 0; z-index: 2; display: grid; place-items: center;
+					width: ${FAB_SIZE}px; height: ${FAB_SIZE}px; padding: 0; border: 1px solid #c77889;
+					border-radius: 50%; cursor: grab; background: #fff4f6; color: #a63e56;
+					box-shadow: 0 7px 18px rgba(111, 31, 49, .22); font: inherit; touch-action: none;
+					user-select: none; transition: transform 160ms ease, box-shadow 160ms ease; }
+				.fab-toggle:hover { transform: translateY(-1px); box-shadow: 0 10px 22px rgba(111, 31, 49, .28); }
+				.fab-toggle:active { transform: scale(.94); }
+				.fab-toggle:focus-visible, .actions button:focus-visible { outline: 3px solid #e1a2b0; outline-offset: 3px; }
+				.fab-icon { display: block; font-size: 27px; line-height: 1; transition: transform 160ms ease; }
+				:host([data-expanded]) .fab-icon { transform: rotate(45deg); }
+				:host([data-dragging]) .fab-toggle { cursor: grabbing; transform: scale(1.06); }
+				[hidden] { display: none !important; }
+				@keyframes menu-in { from { opacity: 0; transform: scale(.96) translateY(4px); }
+					to { opacity: 1; transform: scale(1) translateY(0); } }
+				@media (prefers-reduced-motion: reduce) { *, *::before, *::after {
+					animation-duration: .01ms !important; transition-duration: .01ms !important; } }
 			</style>
-			<div class="panel">
-				<strong class="title">Hanime1 辅助下载</strong>
-				<div class="actions">
-					<button type="button" data-action="single">一键下载最高画质</button>
-					<button type="button" class="secondary" data-action="batch">批量下载清单</button>
+			<div class="surface">
+				<div class="menu" role="group" aria-label="Hanime1 辅助下载" hidden>
+					<strong class="heading">Hanime1 辅助下载</strong>
+					<div class="actions">
+						<div class="action-row"><span class="action-label">一键下载最高画质</span>
+							<button type="button" data-action="single" data-icon="↓" aria-label="一键下载最高画质"></button></div>
+						<div class="action-row"><span class="action-label">批量下载清单</span>
+							<button type="button" data-action="batch" data-icon="⇩" aria-label="批量下载清单"></button></div>
+					</div>
+					<div class="status" role="status" aria-live="polite" hidden></div>
 				</div>
-				<div class="status" role="status" aria-live="polite"></div>
+				<button class="fab-toggle" type="button" aria-expanded="false" aria-label="打开 Hanime1 辅助下载" title="Hanime1 辅助下载">
+					<span class="fab-icon" aria-hidden="true">+</span>
+				</button>
 			</div>`;
 		(document.body || document.documentElement).append(panel);
 
+		const menu = shadow.querySelector('.menu');
+		const toggle = shadow.querySelector('.fab-toggle');
 		const singleButton = shadow.querySelector('[data-action="single"]');
 		const batchButton = shadow.querySelector('[data-action="batch"]');
 		const status = shadow.querySelector('.status');
+		let expanded = false;
+		let position = null;
+		let pointerState = null;
+		let suppressClick = false;
+		let placementFrame = 0;
+
+		function clampPosition(left, top) {
+			const maxLeft = Math.max(EDGE_GAP, window.innerWidth - FAB_SIZE - EDGE_GAP);
+			const maxTop = Math.max(EDGE_GAP, window.innerHeight - FAB_SIZE - EDGE_GAP);
+			return {
+				left: Math.min(maxLeft, Math.max(EDGE_GAP, Number.isFinite(left) ? left : maxLeft)),
+				top: Math.min(maxTop, Math.max(EDGE_GAP, Number.isFinite(top) ? top : maxTop))
+			};
+		}
+
+		function readPosition() {
+			try {
+				const saved = JSON.parse(localStorage.getItem(POSITION_KEY) || 'null');
+				if (saved && Number.isFinite(saved.left) && Number.isFinite(saved.top)) {
+					return clampPosition(saved.left, saved.top);
+				}
+			} catch (error) {
+				// Position memory is optional; restricted storage must not break the toolbar.
+			}
+			return clampPosition(window.innerWidth - FAB_SIZE - EDGE_GAP, window.innerHeight - FAB_SIZE - EDGE_GAP);
+		}
+
+		function persistPosition() {
+			try {
+				localStorage.setItem(POSITION_KEY, JSON.stringify(position));
+			} catch (error) {
+				// Position memory is optional.
+			}
+		}
+
+		function applyPosition(next, persist = false) {
+			position = clampPosition(next.left, next.top);
+			panel.style.left = `${position.left}px`;
+			panel.style.top = `${position.top}px`;
+			if (persist) persistPosition();
+		}
+
+		function updatePlacement() {
+			if (!expanded) return;
+			const rect = toggle.getBoundingClientRect();
+			const menuRect = menu.getBoundingClientRect();
+			const menuWidth = menuRect.width || 280;
+			const menuHeight = menuRect.height || 160;
+			const spaceAbove = rect.top - EDGE_GAP;
+			const spaceBelow = window.innerHeight - rect.bottom - EDGE_GAP;
+			const vertical = spaceBelow >= menuHeight || spaceBelow >= spaceAbove ? 'bottom' : 'top';
+			const canAlignLeft = rect.left + menuWidth <= window.innerWidth - EDGE_GAP;
+			const horizontal = rect.right - menuWidth >= EDGE_GAP ? 'right' : canAlignLeft ? 'left' : 'right';
+			menu.dataset.placement = `${vertical}-${horizontal}`;
+		}
+
+		function schedulePlacement() {
+			if (!expanded || placementFrame) return;
+			placementFrame = window.requestAnimationFrame(() => {
+				placementFrame = 0;
+				updatePlacement();
+			});
+		}
+
+		function setExpanded(value, focus = false) {
+			expanded = Boolean(value);
+			panel.toggleAttribute('data-expanded', expanded);
+			toggle.setAttribute('aria-expanded', String(expanded));
+			menu.hidden = !expanded;
+			if (expanded) {
+				menu.dataset.placement = 'top-right';
+				schedulePlacement();
+				if (focus) window.setTimeout(() => singleButton.focus(), 0);
+			} else if (focus) {
+				toggle.focus();
+			}
+		}
+
+		function onPointerDown(event) {
+			if (event.pointerType === 'mouse' && event.button !== 0) return;
+			pointerState = {
+				id: event.pointerId, x: event.clientX, y: event.clientY,
+				left: position.left, top: position.top, dragging: false
+			};
+			toggle.setPointerCapture?.(event.pointerId);
+		}
+
+		function onPointerMove(event) {
+			if (!pointerState || event.pointerId !== pointerState.id) return;
+			const deltaX = event.clientX - pointerState.x;
+			const deltaY = event.clientY - pointerState.y;
+			if (!pointerState.dragging && Math.hypot(deltaX, deltaY) >= DRAG_THRESHOLD) {
+				pointerState.dragging = true;
+				suppressClick = true;
+				panel.toggleAttribute('data-dragging', true);
+				setExpanded(false);
+			}
+			if (!pointerState.dragging) return;
+			event.preventDefault();
+			applyPosition({ left: pointerState.left + deltaX, top: pointerState.top + deltaY });
+		}
+
+		function onPointerEnd(event) {
+			if (!pointerState || event.pointerId !== pointerState.id) return;
+			const wasDragging = pointerState.dragging;
+			pointerState = null;
+			panel.removeAttribute('data-dragging');
+			try { toggle.releasePointerCapture?.(event.pointerId); } catch (error) { /* already released */ }
+			if (wasDragging) {
+				persistPosition();
+				window.setTimeout(() => { suppressClick = false; }, 0);
+			}
+		}
+
+		function onToggleClick(event) {
+			if (suppressClick) {
+				event.preventDefault();
+				return;
+			}
+			setExpanded(!expanded, event.detail === 0 && !expanded);
+		}
+
+		function onDocumentPointerDown(event) {
+			if (expanded && !event.composedPath().includes(panel)) setExpanded(false);
+		}
+
+		function onKeyDown(event) {
+			if (event.key === 'Escape' && expanded) {
+				event.preventDefault();
+				setExpanded(false, true);
+			}
+		}
+
+		function onViewportChange() {
+			applyPosition(position);
+			schedulePlacement();
+		}
+
+		position = readPosition();
+		applyPosition(position);
+		toggle.addEventListener('pointerdown', onPointerDown);
+		toggle.addEventListener('pointermove', onPointerMove);
+		toggle.addEventListener('pointerup', onPointerEnd);
+		toggle.addEventListener('pointercancel', onPointerEnd);
+		toggle.addEventListener('click', onToggleClick);
+		document.addEventListener('pointerdown', onDocumentPointerDown, true);
+		document.addEventListener('keydown', onKeyDown, true);
+		window.addEventListener('resize', onViewportChange, { passive: true });
+		window.visualViewport?.addEventListener('resize', onViewportChange, { passive: true });
+		window.visualViewport?.addEventListener('scroll', onViewportChange, { passive: true });
+
 		const controller = {
 			panel,
 			jobId: '',
@@ -829,7 +1028,8 @@
 			updateTimer: null,
 			busy: false,
 			setStatus(text) {
-				if (status.textContent !== text) status.textContent = text;
+				status.textContent = text;
+				status.hidden = !text;
 			},
 			scheduleUpdate() {
 				if (controller.updateTimer) return;
@@ -839,11 +1039,10 @@
 				}, 120);
 			},
 			update() {
-				installNativeDownloadInterceptor(controller);
 				const entries = getPlaylistEntries();
-				batchButton.textContent = entries.length > 1
+				batchButton.setAttribute('aria-label', entries.length
 					? `批量下载清单（${entries.length} 集）`
-					: '批量下载清单';
+					: '批量下载清单');
 				batchButton.disabled = controller.busy || !entries.length;
 				singleButton.disabled = controller.busy;
 				if (!controller.jobId && !controller.busy) {
@@ -895,6 +1094,7 @@
 				}
 				controller.busy = true;
 				controller.update();
+				setExpanded(false);
 				try {
 					await openFlowPage(buildDownloadPageUrl(buildWatchUrl(id)));
 					controller.setStatus('已打开下载页，正在自动选择最高画质…');
@@ -924,12 +1124,14 @@
 				};
 				controller.busy = true;
 				controller.update();
+				setExpanded(false);
 				try {
 					await storageSet(getJobKey(id), job);
 					controller.monitorJob(id);
 					await openFlowPage(buildDownloadPageUrl(entries[0].url, id, 0));
 				} catch (error) {
 					controller.busy = false;
+					await updateJob(id, current => ({ ...current, status: 'error', error: error.message }));
 					controller.setStatus(`启动批量下载失败：${error.message}`);
 					controller.update();
 				}
@@ -939,22 +1141,31 @@
 		singleButton.addEventListener('click', event => {
 			event.preventDefault();
 			event.stopPropagation();
-			controller.startSingle();
+			void controller.startSingle();
 		});
 		batchButton.addEventListener('click', event => {
 			event.preventDefault();
 			event.stopPropagation();
-			controller.startBatch();
+			void controller.startBatch();
 		});
+		controller.destroy = () => {
+			if (controller.monitorTimer) window.clearInterval(controller.monitorTimer);
+			if (controller.updateTimer) window.clearTimeout(controller.updateTimer);
+			if (placementFrame) window.cancelAnimationFrame(placementFrame);
+			document.removeEventListener('pointerdown', onDocumentPointerDown, true);
+			document.removeEventListener('keydown', onKeyDown, true);
+			window.removeEventListener('resize', onViewportChange);
+			window.visualViewport?.removeEventListener('resize', onViewportChange);
+			window.visualViewport?.removeEventListener('scroll', onViewportChange);
+			panel.remove();
+		};
 		controller.update();
 		return controller;
 	}
 
 	function destroyWatchController() {
 		if (!state.watchController) return;
-		window.clearInterval(state.watchController.monitorTimer);
-		window.clearTimeout(state.watchController.updateTimer);
-		state.watchController.panel.remove();
+		state.watchController.destroy?.();
 		state.watchController = null;
 	}
 
@@ -988,13 +1199,17 @@
 	}
 
 	function patchHistory() {
+		if (state.historyMethods) return;
+		state.historyMethods = {};
 		['pushState', 'replaceState'].forEach(methodName => {
 			const original = window.history[methodName];
-			window.history[methodName] = function (...args) {
+			const wrapped = function (...args) {
 				const result = original.apply(this, args);
 				scheduleRoute();
 				return result;
 			};
+			state.historyMethods[methodName] = { original, wrapped };
+			window.history[methodName] = wrapped;
 		});
 		window.addEventListener('popstate', scheduleRoute);
 	}
@@ -1010,7 +1225,35 @@
 		state.domObserver.observe(document.body, { childList: true, subtree: true });
 	}
 
+	function cleanupInstance() {
+		if (state.routeTimer) {
+			window.clearTimeout(state.routeTimer);
+			state.routeTimer = null;
+		}
+		state.domObserver?.disconnect();
+		state.domObserver = null;
+		destroyWatchController();
+		window.removeEventListener('popstate', scheduleRoute);
+		if (state.historyMethods) {
+			Object.entries(state.historyMethods).forEach(([methodName, methods]) => {
+				if (window.history[methodName] === methods.wrapped) {
+					window.history[methodName] = methods.original;
+				}
+			});
+			state.historyMethods = null;
+		}
+		if (window[INSTANCE_KEY]?.state === state) {
+			delete window[INSTANCE_KEY];
+		}
+	}
+
 	function initialize() {
+		try {
+			window[INSTANCE_KEY]?.destroy?.();
+		} catch (error) {
+			console.warn('[Hanime1 Auxiliary] 清理已有脚本实例失败', error);
+		}
+		window[INSTANCE_KEY] = { state, destroy: cleanupInstance };
 		patchHistory();
 		installObserver();
 		applyRoute();
